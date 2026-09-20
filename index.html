@@ -76,9 +76,23 @@ canvas{position:absolute; inset:0; width:100%; height:100%; transform:scaleX(-1)
 </div>
 
 <script>
-const VISION_BASE='https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.14';
-const HAND_MODEL='https://storage.googleapis.com/mediapipe-models/hand_landmarker/hand_landmarker/float16/1/hand_landmarker.task';
-const FACE_MODEL='https://storage.googleapis.com/mediapipe-models/face_detector/blaze_face_short_range/float16/1/blaze_face_short_range.tflite';
+// Vendored locally (vendor/) so the model never depends on the network being
+// up at the moment this launches -- it used to fetch these from jsdelivr/
+// Google Cloud Storage on every single start, which silently failed whenever
+// this ran before Wi-Fi/DNS was ready after a reboot: the camera came up fine
+// (getUserMedia is local, not network-dependent) while the model never
+// arrived and there was no retry, so it just sat there watching with no
+// brain, permanently, until manually restarted. CDN paths kept only as a
+// last-resort fallback if the vendored copy is ever missing.
+// Leading "./" matters: a bare "vendor/..." specifier gets treated as a
+// package name by the module resolver and fails outright (Chromium only
+// resolves relative-URL imports, not bare specifiers, for dynamic import()).
+const VISION_BASE_LOCAL='./vendor/tasks-vision-0.10.14';
+const VISION_BASE_CDN='https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.14';
+const HAND_MODEL_LOCAL='./vendor/models/hand_landmarker.task';
+const HAND_MODEL_CDN='https://storage.googleapis.com/mediapipe-models/hand_landmarker/hand_landmarker/float16/1/hand_landmarker.task';
+const FACE_MODEL_LOCAL='./vendor/models/blaze_face_short_range.tflite';
+const FACE_MODEL_CDN='https://storage.googleapis.com/mediapipe-models/face_detector/blaze_face_short_range/float16/1/blaze_face_short_range.tflite';
 
 const TICK_MS=180;
 const ALERT_FRAMES=6;
@@ -112,15 +126,22 @@ function withTimeout(promise, ms, timeoutMessage){
 }
 
 async function loadModels(){
-  const visionMod=await import(VISION_BASE+'/vision_bundle.mjs');
+  let visionBase=VISION_BASE_LOCAL, handModel=HAND_MODEL_LOCAL, faceModel=FACE_MODEL_LOCAL, visionMod;
+  try{
+    visionMod=await import(visionBase+'/vision_bundle.mjs');
+  }catch(localErr){
+    console.error('Vendored model bundle missing, falling back to CDN', localErr);
+    visionBase=VISION_BASE_CDN; handModel=HAND_MODEL_CDN; faceModel=FACE_MODEL_CDN;
+    visionMod=await import(visionBase+'/vision_bundle.mjs');
+  }
   const {FilesetResolver, HandLandmarker, FaceDetector}=visionMod;
-  const vision=await FilesetResolver.forVisionTasks(VISION_BASE+'/wasm');
+  const vision=await FilesetResolver.forVisionTasks(visionBase+'/wasm');
   const handOpts={
-    baseOptions:{modelAssetPath:HAND_MODEL},
+    baseOptions:{modelAssetPath:handModel},
     numHands:2, runningMode:'VIDEO',
     minHandDetectionConfidence:0.3, minHandPresenceConfidence:0.3, minTrackingConfidence:0.3
   };
-  const faceOpts={ baseOptions:{modelAssetPath:FACE_MODEL}, runningMode:'VIDEO' };
+  const faceOpts={ baseOptions:{modelAssetPath:faceModel}, runningMode:'VIDEO' };
   try{
     handLandmarker=await HandLandmarker.createFromOptions(vision, {...handOpts, baseOptions:{...handOpts.baseOptions, delegate:'GPU'}});
     faceDetector=await FaceDetector.createFromOptions(vision, {...faceOpts, baseOptions:{...faceOpts.baseOptions, delegate:'GPU'}});
@@ -129,6 +150,9 @@ async function loadModels(){
     faceDetector=await FaceDetector.createFromOptions(vision, {...faceOpts, baseOptions:{...faceOpts.baseOptions, delegate:'CPU'}});
   }
 }
+
+let startRetryDelayMs=2000;
+const START_MAX_RETRY_DELAY_MS=15000;
 
 async function start(){
   setStatus(null, 'Requesting camera…');
@@ -139,18 +163,28 @@ async function start(){
     await video.play();
     document.getElementById('previewWrap').classList.add('active');
 
-    setStatus(null, 'Downloading on-device model…');
-    await withTimeout(loadModels(), 120000, 'Model download took too long. Check your connection and reload.');
+    setStatus(null, 'Loading on-device model…');
+    await withTimeout(loadModels(), 120000, 'Model load took too long.');
 
     setStatus('watching', 'Watching');
     tickHandle=setInterval(tick, TICK_MS);
+    startRetryDelayMs=2000;
   }catch(err){
     console.error('Trichyguard failed to start', err);
-    let msg='Could not start.';
-    if(err && err.name==='NotAllowedError') msg='Camera permission was denied.';
-    else if(err && err.name==='NotFoundError') msg='No camera was found on this device.';
-    else if(err && err.message) msg=err.message;
-    showError(msg);
+    // Camera-permission/no-camera errors are permanent -- retrying won't
+    // change the answer, so surface those and stop. Everything else (model
+    // load failing/timing out, most likely from this running before the
+    // network is actually up right after a reboot) gets retried with
+    // backoff instead of leaving the app watching with no model, silently,
+    // for the rest of the session.
+    if(err && (err.name==='NotAllowedError' || err.name==='NotFoundError')){
+      showError(err.name==='NotAllowedError' ? 'Camera permission was denied.' : 'No camera was found on this device.');
+      return;
+    }
+    if(stream){ stream.getTracks().forEach(t=>t.stop()); stream=null; }
+    showError((err && err.message ? err.message : 'Could not start.')+' Retrying in '+(startRetryDelayMs/1000)+'s…');
+    setTimeout(start, startRetryDelayMs);
+    startRetryDelayMs=Math.min(startRetryDelayMs*2, START_MAX_RETRY_DELAY_MS);
   }
 }
 

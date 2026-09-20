@@ -33,7 +33,16 @@ function hypr(...args) {
 // ~23% rather than climbing.
 app.commandLine.appendSwitch('disable-gpu-compositing');
 
-const APP_URL = 'https://sammynashed.github.io/Trichyguard-AI/';
+// Loads the sibling index.html directly instead of the published GitHub
+// Pages URL. This used to hit the network on every single launch, for the
+// page AND for the MediaPipe model files it then fetched from jsdelivr/
+// Google Cloud Storage -- exactly the thing that broke after a reboot, since
+// this is one of the first exec-once lines to fire, often before Wi-Fi/DNS
+// is actually up. getUserMedia doesn't need the network, so the camera
+// always came up fine while the model silently never arrived. The model
+// files are now vendored in ../vendor/, so this whole app -- page and model
+// both -- needs zero network to run.
+const LOCAL_APP_PATH = path.join(__dirname, '..', 'index.html');
 const PINNED_SIZE = { width: 360, height: 480 };
 
 let mainWindow = null;
@@ -78,11 +87,23 @@ function createWindow() {
   mainWindow.webContents.on('render-process-gone', (event, details) => {
     console.log('[renderer crashed]', JSON.stringify(details));
   });
+  // Loading a local file should never fail, but keep a cheap retry as a
+  // safety net (e.g. the checkout path being wrong) instead of leaving the
+  // window blank forever.
+  let retryDelayMs = 2000;
+  const MAX_RETRY_DELAY_MS = 15000;
   mainWindow.webContents.on('did-fail-load', (event, errorCode, errorDescription) => {
-    console.log('[did-fail-load]', errorCode, errorDescription);
+    console.log('[did-fail-load]', errorCode, errorDescription, '-- retrying in', retryDelayMs, 'ms');
+    setTimeout(() => {
+      if (mainWindow && !mainWindow.isDestroyed()) mainWindow.loadFile(LOCAL_APP_PATH);
+    }, retryDelayMs);
+    retryDelayMs = Math.min(retryDelayMs * 2, MAX_RETRY_DELAY_MS);
+  });
+  mainWindow.webContents.on('did-finish-load', () => {
+    retryDelayMs = 2000;
   });
 
-  mainWindow.loadURL(APP_URL);
+  mainWindow.loadFile(LOCAL_APP_PATH);
 
   mainWindow.on('close', (e) => {
     if (!app.isQuitting) {
